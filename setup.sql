@@ -1,0 +1,171 @@
+-- 에인헤랴르 체험 서버. Supabase의 SQL Editor에 전부 붙여 넣고 Run을 누르면 끝납니다.
+-- 여러 번 실행해도 됩니다. 이미 있는 계정과 글은 지워지지 않습니다.
+-- 만드는 것은 모두 ein_ 으로 시작하고, 다른 표는 건드리지 않습니다.
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+
+create table if not exists ein_user(
+  id text primary key, name text not null unique, pw text not null,
+  role text not null default 'runner' check (role in ('runner','master','admin')),
+  house text not null, blocked boolean not null default false,
+  me jsonb not null default '{}', fails int not null default 0, wait timestamptz,
+  made timestamptz not null default now(), seen timestamptz not null default now());
+create table if not exists ein_token(h text primary key, uid text not null references ein_user(id) on delete cascade, at timestamptz not null default now());
+create table if not exists ein_cell(k text primary key, v jsonb, seq bigint not null, own text, aud text[]);
+create index if not exists ein_cell_seq on ein_cell(seq);
+create table if not exists ein_here(uid text primary key references ein_user(id) on delete cascade, room text, x int, y int, em text, say text, sid bigint, at timestamptz not null default now());
+create table if not exists ein_set(one boolean primary key default true check (one), open boolean not null default true, code text not null default '', epoch int not null default 1);
+insert into ein_set default values on conflict do nothing;
+create sequence if not exists ein_seq;
+
+-- 표는 아무도 직접 읽거나 쓸 수 없습니다. 아래 함수로만 드나듭니다.
+alter table ein_user enable row level security; alter table ein_token enable row level security;
+alter table ein_cell enable row level security; alter table ein_here enable row level security; alter table ein_set enable row level security;
+revoke all on ein_user, ein_token, ein_cell, ein_here, ein_set from public, anon, authenticated;
+revoke all on sequence ein_seq from public, anon, authenticated;
+
+create or replace function ein_x_who(t text) returns ein_user language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user; begin
+  select a.* into u from ein_user a join ein_token b on b.uid = a.id where b.h = encode(digest(coalesce(t,''),'sha256'),'hex') and b.at > now() - interval '60 days';
+  if u.id is null then raise exception 'login'; end if;
+  if u.blocked then raise exception 'blocked'; end if;
+  return u; end $$;
+
+create or replace function ein_x_cell(k0 text, v0 jsonb, own0 text, aud0 text[]) returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  insert into ein_cell(k,v,seq,own,aud) values (k0,v0,nextval('ein_seq'),own0,aud0)
+  on conflict (k) do update set v = excluded.v, seq = excluded.seq;
+end $$;
+
+create or replace function ein_x_mem(i text) returns void language sql security definer set search_path = public, extensions as $$
+  select ein_x_cell('mem/'||id, jsonb_build_object('name',name,'role',role,'house',house,'blocked',blocked), id, null) from ein_user where id = i $$;
+
+create or replace function ein_x_token(i text) returns text language plpgsql security definer set search_path = public, extensions as $$
+declare t text := encode(gen_random_bytes(32),'hex'); begin
+  delete from ein_token where at < now() - interval '60 days';
+  insert into ein_token(h,uid) values (encode(digest(t,'sha256'),'hex'), i); return t; end $$;
+
+-- 가입할 수 있는지, 첫 계정인지 알려 줍니다
+create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
+  select jsonb_build_object('open',open,'code',code<>'','first',not exists(select 1 from ein_user)) from ein_set $$;
+
+-- 가입. 맨 처음 만든 계정이 관리자가 됩니다
+create or replace function ein_join(n text, p text, ho text, c text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare s ein_set; i text := encode(gen_random_bytes(5),'hex'); f boolean; begin
+  perform pg_advisory_xact_lock(7701); select * into s from ein_set; f := not exists(select 1 from ein_user);
+  n := regexp_replace(trim(coalesce(n,'')),'\s+',' ','g');
+  if not s.open and not f then raise exception 'closed'; end if;
+  if s.code <> '' and s.code <> trim(coalesce(c,'')) and not f then raise exception 'code'; end if;
+  if char_length(n) not between 1 and 10 or n !~ '^[0-9A-Za-z가-힣 _.-]+$' or n ~ '^(러너 ?[0-9]+|총괄|시스템|스토리|운영진|관리자|나|방문자)$' then raise exception 'name'; end if;
+  if char_length(coalesce(p,'')) not between 6 and 60 then raise exception 'pw'; end if;
+  if ho not in ('그리핀도르','슬리데린','후플푸프','래번클로') then raise exception 'house'; end if;
+  if exists(select 1 from ein_user where lower(name) = lower(n)) then raise exception 'taken'; end if;
+  if (select count(*) from ein_user) >= 200 then raise exception 'closed'; end if;
+  insert into ein_user(id,name,pw,role,house) values (i,n,crypt(p,gen_salt('bf',8)),case when f then 'admin' else 'runner' end,ho);
+  perform ein_x_mem(i);
+  return jsonb_build_object('t',ein_x_token(i),'id',i); end $$;
+
+create or replace function ein_login(n text, p text) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user; begin
+  select * into u from ein_user where lower(name) = lower(regexp_replace(trim(coalesce(n,'')),'\s+',' ','g')) for update;
+  if u.id is null then return jsonb_build_object('e','wrong'); end if;
+  if u.wait > now() then return jsonb_build_object('e','wait'); end if;
+  if u.pw <> crypt(coalesce(p,''),u.pw) then
+    update ein_user set fails = case when fails >= 4 then 0 else fails+1 end, wait = case when fails >= 4 then now() + interval '3 minutes' else null end where id = u.id;
+    return jsonb_build_object('e','wrong'); end if;
+  if u.blocked then return jsonb_build_object('e','blocked'); end if;
+  update ein_user set fails = 0, wait = null, seen = now() where id = u.id;
+  return jsonb_build_object('t',ein_x_token(u.id),'id',u.id); end $$;
+
+create or replace function ein_logout(t text) returns void language sql security definer set search_path = public, extensions as $$
+  delete from ein_token where h = encode(digest(coalesce(t,''),'sha256'),'hex') $$;
+
+-- 새로 바뀐 것만 가져옵니다. 우편과 문의와 메모는 볼 수 있는 사람에게만 갑니다
+create or replace function ein_pull(t text, since bigint, full0 boolean default false) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; c jsonb; m bigint; begin
+  if u.seen < now() - interval '1 minute' then update ein_user set seen = now() where id = u.id; end if;
+  select coalesce(jsonb_agg(jsonb_build_array(k,v,seq) order by seq),'[]'), max(seq) into c, m from ein_cell
+    where seq > since and (since > 0 or v is not null) and (aud is null or 'u:'||u.id = any(aud) or (st and 'ein' = any(aud)));
+  return jsonb_build_object('c',c,'s',greatest(coalesce(m,0),since),'e',(select epoch from ein_set),'id',u.id,'name',u.name,'role',u.role,'house',u.house) || case when full0 then jsonb_build_object('me',u.me) else '{}' end; end $$;
+
+create or replace function ein_save(t text, b jsonb) returns void language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); begin
+  if length(b::text) > 200000 then raise exception 'big'; end if; update ein_user set me = b where id = u.id; end $$;
+
+-- 쓰기. ops = [{k:열쇠, v:값(없으면 지움), d:더할 수}]
+create or replace function ein_put(t text, ops jsonb) returns void language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text := 'u:'||u.id; o jsonb; k0 text; v0 jsonb; q text[]; kd text; c ein_cell; ok boolean; a text[]; h0 text; begin
+  if jsonb_typeof(ops) <> 'array' or jsonb_array_length(ops) > 60 or length(ops::text) > 60000 then raise exception 'big'; end if;
+  perform pg_advisory_xact_lock(7702);
+  for o in select * from jsonb_array_elements(ops) loop
+    k0 := o->>'k'; v0 := nullif(o->'v','null'::jsonb); q := string_to_array(k0,'/'); kd := q[1]; a := null; ok := false; c := null;
+    if k0 is null or length(k0) > 120 or k0 !~ '^[0-9A-Za-z가-힣_|:./ -]+$' then raise exception 'no'; end if;
+    select * into c from ein_cell where k = k0;
+    if kd in ('toot','re') then
+      h0 := case when kd = 'toot' then v0->>'h' else v0->>0 end;
+      ok := case when c.k is null then v0 is not null and (h0 = me or (st and h0 = 'ein')) else (c.own = u.id or st) and (v0 is null or h0 = case when kd='toot' then c.v->>'h' else c.v->>0 end) end;
+    elsif kd = 'say' then
+      ok := c.k is null and (st or (v0->>0 = 'a' and v0->>1 = u.name));
+    elsif kd = 'dm' then
+      a := string_to_array(regexp_replace(q[2],'^o:',''),'|');
+      ok := c.k is null and array_length(a,1) = 2 and ((v0->>0 = me and me = any(a)) or (st and v0->>0 = 'ein' and 'ein' = any(a)));
+    elsif kd = 'ask' then a := array[me,'ein']; ok := c.k is null and v0->>'who' = me;
+    elsif kd = 'fv' then ok := q[3] = u.id;
+    elsif kd = 'lk' then ok := q[2] = u.id;
+    elsif kd = 'jn' then ok := q[3] = u.name;
+    elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
+    elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx') then ok := st;
+    elsif kd = 'memo' then ok := st; a := array['ein'];
+    elsif kd = 'an' then ok := st; select aud into a from ein_cell where k = 'ask/'||q[2]; a := coalesce(a,array['ein']);
+    elsif kd = 'pay' then ok := st and c.k is null; a := array['u:'||q[2],'ein'];
+    end if;
+    if ok is not true then raise exception 'no'; end if;
+    if o ? 'd' then
+      if kd not in ('sold') then raise exception 'no'; end if;
+      v0 := to_jsonb(coalesce((c.v)::text::int,0) + (o->>'d')::int);
+    end if;
+    if c.k is null and v0 is null then continue; end if;
+    perform ein_x_cell(k0, v0, u.id, a);
+  end loop; end $$;
+
+-- 주사위는 서버가 굴립니다. 공격이고 자동 계산이면 보스 피해까지 한 번에 적습니다
+create or replace function ein_roll(t text, rm text, kind text, tn int, raid boolean) returns int language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); n int := 1 + (('x'||encode(gen_random_bytes(4),'hex'))::bit(32)::bigint % 100)::int; hit boolean; d int; begin
+  if rm !~ '^[a-z0-9]{1,30}$' or length(kind) > 12 then raise exception 'no'; end if;
+  if (select count(*) from ein_cell where own = u.id and k like 'say/%' and k like 'say/'||rm||'/%') > 2000 then raise exception 'big'; end if;
+  perform pg_advisory_xact_lock(7702);
+  hit := raid and kind = '공격' and coalesce((select v::text from ein_cell where k = 'bs/'||rm||'/dm'),'0') <> '1';
+  perform ein_x_cell('say/'||rm||'/'||to_char(clock_timestamp(),'YYYYMMDDHH24MISSUS')||u.id, jsonb_build_array('d',u.name,kind,n,case when hit then n else 0 end), u.id, null);
+  if raid then perform ein_x_cell('ac/'||rm||'/'||u.name, jsonb_build_array(kind,n,tn), u.id, null); end if;
+  if hit then select coalesce((select v::text::int from ein_cell where k = 'bs/'||rm||'/dg'),0) into d; perform ein_x_cell('bs/'||rm||'/dg', to_jsonb(d+n), u.id, null); end if;
+  return n; end $$;
+
+-- 기숙사. 내 자리를 알리고 같은 방 사람을 받아 옵니다
+create or replace function ein_dorm(t text, rm text, b jsonb) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); begin
+  if b is not null then
+    insert into ein_here(uid,room,x,y,em,say,sid,at) values (u.id,left(rm,20),(b->>'x')::int,(b->>'y')::int,left(coalesce(b->>'em',''),2),left(coalesce(b->>'say',''),60),(b->>'sid')::bigint,now())
+    on conflict (uid) do update set room=excluded.room,x=excluded.x,y=excluded.y,em=excluded.em,say=excluded.say,sid=excluded.sid,at=now();
+  end if;
+  return (select coalesce(jsonb_agg(jsonb_build_object('id',uid,'x',x,'y',y,'em',em,'say',say,'sid',sid)),'[]') from ein_here where room = rm and uid <> u.id and at > now() - interval '12 seconds'); end $$;
+
+-- 관리자 창
+create or replace function ein_admin(t text, act text, a text default '', b text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); x ein_user; begin
+  if u.role <> 'admin' then raise exception 'no'; end if;
+  if act in ('role','block','pw') then
+    perform pg_advisory_xact_lock(7701); select * into x from ein_user where id = a; if x.id is null then raise exception 'no'; end if;
+    if x.role = 'admin' and ((act = 'role' and b <> 'admin') or act = 'block') and (select count(*) from ein_user where role = 'admin' and not blocked) <= 1 then raise exception 'last'; end if;
+    if act = 'role' then update ein_user set role = b where id = a;
+    elsif act = 'block' then update ein_user set blocked = (b = '1') where id = a; if b = '1' then delete from ein_here where uid = a; end if;
+    else if char_length(b) not between 6 and 60 then raise exception 'pw'; end if; update ein_user set pw = crypt(b,gen_salt('bf',8)), fails = 0, wait = null where id = a; delete from ein_token where uid = a and a <> u.id; end if;
+    perform pg_advisory_xact_lock(7702); perform ein_x_mem(a);
+  elsif act = 'open' then update ein_set set open = (b = '1');
+  elsif act = 'code' then update ein_set set code = left(trim(b),30);
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_cell where k not like 'mem/%' and k not like 'lk/%'; delete from ein_here; update ein_user set me = '{}'; update ein_set set epoch = epoch + 1;
+  elsif act <> 'list' then raise exception 'no'; end if;
+  return (select jsonb_build_object('open',open,'code',code,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
+
+revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text) from public, anon, authenticated;
+grant execute on function ein_info(), ein_join(text,text,text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text) to anon;
+notify pgrst, 'reload schema';
