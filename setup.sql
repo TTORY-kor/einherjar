@@ -47,7 +47,7 @@ declare t text := encode(gen_random_bytes(32),'hex'); begin
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('open',open,'code',code<>'','first',not exists(select 1 from ein_user)) from ein_set $$;
+  select jsonb_build_object('open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 가입. 맨 처음 만든 계정이 관리자가 됩니다
 create or replace function ein_join(n text, p text, ho text, c text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
@@ -115,6 +115,7 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
     elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx') then ok := st;
+    elsif kd = 'ph' then ok := u.role = 'admin' and k0 = 'ph/0' and v0::text in ('0','1','2','3');
     elsif kd = 'memo' then ok := st; a := array['ein'];
     elsif kd = 'an' then ok := st; select aud into a from ein_cell where k = 'ask/'||q[2]; a := coalesce(a,array['ein']);
     elsif kd = 'pay' then ok := st and c.k is null; a := array['u:'||q[2],'ein'];
@@ -162,7 +163,7 @@ declare u ein_user := ein_x_who(t); x ein_user; begin
     perform pg_advisory_xact_lock(7702); perform ein_x_mem(a);
   elsif act = 'open' then update ein_set set open = (b = '1');
   elsif act = 'code' then update ein_set set code = left(trim(b),30);
-  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_cell where k not like 'mem/%' and k not like 'lk/%'; delete from ein_here; update ein_user set me = '{}'; update ein_set set epoch = epoch + 1;
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here; update ein_user set me = '{}'; update ein_set set epoch = epoch + 1;
   elsif act <> 'list' then raise exception 'no'; end if;
   return (select jsonb_build_object('open',open,'code',code,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
