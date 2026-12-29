@@ -10,6 +10,9 @@ create table if not exists ein_user(
   house text not null, blocked boolean not null default false,
   me jsonb not null default '{}', fails int not null default 0, wait timestamptz,
   made timestamptz not null default now(), seen timestamptz not null default now());
+-- 아이디(@ 뒤에 쓰는 것)와 캐릭터 이름은 따로 둡니다. 마스토돈 아이디와 같은 규칙입니다
+alter table ein_user add column if not exists acct text;
+create unique index if not exists ein_user_acct on ein_user(lower(acct));
 create table if not exists ein_token(h text primary key, uid text not null references ein_user(id) on delete cascade, at timestamptz not null default now());
 create table if not exists ein_cell(k text primary key, v jsonb, seq bigint not null, own text, aud text[]);
 create index if not exists ein_cell_seq on ein_cell(seq);
@@ -21,11 +24,14 @@ alter table ein_set add column if not exists bkat timestamptz;
 create table if not exists ein_tx(id bigserial primary key, uid text not null references ein_user(id) on delete cascade, cid text not null, at timestamptz not null, kind text not null, txt text not null, n int not null, bal int not null, item text not null default '', q int not null default 0, oth text not null default '', unique(uid,cid));
 insert into ein_set default values on conflict do nothing;
 create sequence if not exists ein_seq;
+-- 그림. 글과 따로 두고, 보는 사람이 필요할 때만 가져갑니다. 한 장 280,000자(약 200KB), 한 사람 100장, 모두 합쳐 300MB까지입니다
+create table if not exists ein_img(id text primary key, uid text not null references ein_user(id) on delete cascade, at timestamptz not null default now(), d text not null);
+create index if not exists ein_img_uid on ein_img(uid);
 
 -- 표는 아무도 직접 읽거나 쓸 수 없습니다. 아래 함수로만 드나듭니다.
 alter table ein_user enable row level security; alter table ein_token enable row level security;
-alter table ein_cell enable row level security; alter table ein_here enable row level security; alter table ein_set enable row level security; alter table ein_tx enable row level security;
-revoke all on ein_tx, ein_user, ein_token, ein_cell, ein_here, ein_set from public, anon, authenticated;
+alter table ein_cell enable row level security; alter table ein_here enable row level security; alter table ein_set enable row level security; alter table ein_tx enable row level security; alter table ein_img enable row level security;
+revoke all on ein_img, ein_tx, ein_user, ein_token, ein_cell, ein_here, ein_set from public, anon, authenticated;
 revoke all on sequence ein_seq, ein_tx_id_seq from public, anon, authenticated;
 
 create or replace function ein_x_who(t text) returns ein_user language plpgsql security definer set search_path = public, extensions as $$
@@ -42,7 +48,7 @@ begin
 end $$;
 
 create or replace function ein_x_mem(i text) returns void language sql security definer set search_path = public, extensions as $$
-  select ein_x_cell('mem/'||id, jsonb_build_object('name',name,'role',role,'house',house,'blocked',blocked), id, null) from ein_user where id = i $$;
+  select ein_x_cell('mem/'||id, jsonb_build_object('name',name,'acct',acct,'role',role,'house',house,'blocked',blocked), id, null) from ein_user where id = i $$;
 
 create or replace function ein_x_token(i text) returns text language plpgsql security definer set search_path = public, extensions as $$
 declare t text := encode(gen_random_bytes(32),'hex'); begin
@@ -51,10 +57,19 @@ declare t text := encode(gen_random_bytes(32),'hex'); begin
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',3,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',5,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+
+-- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
+create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
+begin
+  ac := lower(trim(leading '@' from trim(coalesce(ac,''))));
+  if ac !~ '^[a-z0-9_]{3,30}$' or ac in ('einherjar','system','story','admin','runner') or ac ~ '^runner[0-9]+$' then raise exception 'acct'; end if;
+  if exists(select 1 from ein_user where id <> i and (lower(acct) = ac or lower(name) = ac)) then raise exception 'actk'; end if;
+  return ac; end $$;
 
 -- 가입. 맨 처음 만든 계정이 관리자가 됩니다
-create or replace function ein_join(n text, p text, ho text, c text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+drop function if exists ein_join(text,text,text,text);
+create or replace function ein_join(n text, p text, ho text, c text default '', ac text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare s ein_set; i text := encode(gen_random_bytes(5),'hex'); f boolean; begin
   perform pg_advisory_xact_lock(7701); select * into s from ein_set; f := not exists(select 1 from ein_user);
   n := regexp_replace(trim(coalesce(n,'')),'\s+',' ','g');
@@ -63,15 +78,17 @@ declare s ein_set; i text := encode(gen_random_bytes(5),'hex'); f boolean; begin
   if char_length(n) not between 1 and 10 or n !~ '^[0-9A-Za-z가-힣 _.-]+$' or n ~ '^(러너 ?[0-9]+|총괄|시스템|스토리|운영진|관리자|나|방문자)$' then raise exception 'name'; end if;
   if char_length(coalesce(p,'')) not between 6 and 60 then raise exception 'pw'; end if;
   if ho not in ('그리핀도르','슬리데린','후플푸프','래번클로') then raise exception 'house'; end if;
-  if exists(select 1 from ein_user where lower(name) = lower(n)) then raise exception 'taken'; end if;
+  if exists(select 1 from ein_user where lower(name) = lower(n) or lower(acct) = lower(n)) then raise exception 'taken'; end if;
+  if coalesce(ac,'') <> '' then ac := ein_x_acct(ac,''); else ac := null; end if;
   if (select count(*) from ein_user) >= 200 then raise exception 'closed'; end if;
-  insert into ein_user(id,name,pw,role,house) values (i,n,crypt(p,gen_salt('bf',8)),case when f then 'admin' else 'runner' end,ho);
+  insert into ein_user(id,name,acct,pw,role,house) values (i,n,ac,crypt(p,gen_salt('bf',8)),case when f then 'admin' else 'runner' end,ho);
   perform ein_x_mem(i);
   return jsonb_build_object('t',ein_x_token(i),'id',i); end $$;
 
 create or replace function ein_login(n text, p text) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user; begin
-  select * into u from ein_user where lower(name) = lower(regexp_replace(trim(coalesce(n,'')),'\s+',' ','g')) for update;
+  n := lower(regexp_replace(trim(leading '@' from trim(coalesce(n,''))),'\s+',' ','g'));
+  select * into u from ein_user where lower(acct) = n or lower(name) = n order by (lower(acct) = n) desc nulls last limit 1 for update;
   if u.id is null then return jsonb_build_object('e','wrong'); end if;
   if u.wait > now() then return jsonb_build_object('e','wait'); end if;
   if u.pw <> crypt(coalesce(p,''),u.pw) then
@@ -80,6 +97,12 @@ declare u ein_user; begin
   if u.blocked then return jsonb_build_object('e','blocked'); end if;
   update ein_user set fails = 0, wait = null, seen = now() where id = u.id;
   return jsonb_build_object('t',ein_x_token(u.id),'id',u.id); end $$;
+
+-- 아이디가 없던 계정은 스스로 한 번 정합니다. 그 뒤에는 관리자만 바꿉니다
+create or replace function ein_acct(t text, ac text) returns void language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); begin
+  perform pg_advisory_xact_lock(7701); if u.acct is not null then raise exception 'no'; end if;
+  update ein_user set acct = ein_x_acct(ac,u.id) where id = u.id; perform pg_advisory_xact_lock(7702); perform ein_x_mem(u.id); end $$;
 
 create or replace function ein_logout(t text) returns void language sql security definer set search_path = public, extensions as $$
   delete from ein_token where h = encode(digest(coalesce(t,''),'sha256'),'hex') $$;
@@ -133,6 +156,18 @@ declare u ein_user := ein_x_who(t); begin
     select u.id, left(r->>0,40), least(now(), greatest(now() - interval '7 days', to_timestamp((r->>1)::bigint/1000.0))), left(r->>2,10), left(coalesce(r->>3,''),120), (r->>4)::int, (r->>5)::int, left(coalesce(r->>6,''),40), coalesce((r->>7)::int,0), left(coalesce(r->>8,''),20)
     from jsonb_array_elements(rows) r on conflict (uid,cid) do nothing; end $$;
 
+create or replace function ein_img_put(t text, d0 text) returns text language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); i text := encode(gen_random_bytes(9),'hex'); begin
+  if length(d0) > 280000 then raise exception 'big'; end if;
+  if d0 !~ '^data:image/(webp|jpeg|png);base64,' or substr(d0,strpos(d0,',')+1) ~ '[^A-Za-z0-9+/=]' then raise exception 'no'; end if;
+  perform pg_advisory_xact_lock(7703);
+  if (select count(*) from ein_img where uid = u.id) >= 100 then raise exception 'imgn'; end if;
+  if pg_total_relation_size('ein_img') > 300000000 then raise exception 'imgs'; end if;
+  insert into ein_img(id,uid,d) values (i,u.id,d0); return i; end $$;
+
+create or replace function ein_img(t text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); begin return (select d from ein_img where id = i); end $$;
+
 -- 구글 시트 백업. 관리자가 만든 열쇠가 있어야만 읽을 수 있고, 우편 내용과 비밀번호는 내보내지 않습니다
 -- 시트가 이미 가져간 거래 내역은 30일 뒤에 여기서 지워 사이트를 가볍게 둡니다
 create or replace function ein_backup(key text, a bigint default 0, o bigint default 0) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
@@ -168,6 +203,9 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'fv' then ok := q[3] = u.id;
     elsif kd = 'lk' then ok := q[2] = u.id;
     elsif kd = 'qa' then ok := q[2] = u.id and (v0 is null or length(coalesce(v0->>'x','')) <= 400);
+    elsif kd = 'pf' then ok := q[2] = u.id and array_length(q,1) = 2 and (v0 is null or length(v0::text) < 20000);
+    elsif kd = 'rl' then ok := q[2] = u.id and (v0 is null or length(v0::text) < 600);
+    elsif kd = 'dc' then ok := st and q[2] in ('n','r','w','s') and array_length(q,1) = 2;
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
     elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx','qo','qt') then ok := st;
@@ -189,6 +227,10 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
       v0 := to_jsonb(coalesce((c.v)::text::int,0) + (o->>'d')::int);
     end if;
     if c.k is null and v0 is null then continue; end if;
+    -- 글을 지우면 그 글에 붙은 그림도 지웁니다
+    if v0 is null and kd in ('toot','re') then
+      delete from ein_img where uid = c.own and id in (select jsonb_array_elements_text(z) from (select case when kd = 'toot' then c.v->'im' else c.v->9 end z) y where jsonb_typeof(z) = 'array');
+    end if;
     perform ein_x_cell(k0, v0, u.id, a);
     if kd = 'sc' then perform ein_x_nxt(); end if;
   end loop; end $$;
@@ -218,10 +260,11 @@ declare u ein_user := ein_x_who(t); begin
 create or replace function ein_admin(t text, act text, a text default '', b text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
   if u.role <> 'admin' then raise exception 'no'; end if;
-  if act in ('role','block','pw') then
+  if act in ('role','block','pw','acct') then
     perform pg_advisory_xact_lock(7701); select * into x from ein_user where id = a; if x.id is null then raise exception 'no'; end if;
     if x.role = 'admin' and ((act = 'role' and b <> 'admin') or act = 'block') and (select count(*) from ein_user where role = 'admin' and not blocked) <= 1 then raise exception 'last'; end if;
     if act = 'role' then update ein_user set role = b where id = a;
+    elsif act = 'acct' then update ein_user set acct = ein_x_acct(b,a) where id = a;
     elsif act = 'block' then update ein_user set blocked = (b = '1') where id = a; if b = '1' then delete from ein_here where uid = a; end if;
     else if char_length(b) not between 6 and 60 then raise exception 'pw'; end if; update ein_user set pw = crypt(b,gen_salt('bf',8)), fails = 0, wait = null where id = a; delete from ein_token where uid = a and a <> u.id; end if;
     perform pg_advisory_xact_lock(7702); perform ein_x_mem(a);
@@ -229,10 +272,10 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
   elsif act = 'code' then update ein_set set code = left(trim(b),30) where one;
   elsif act = 'bk' then k0 := encode(gen_random_bytes(24),'hex'); update ein_set set bk = encode(digest(k0,'sha256'),'hex'), bkat = null where one;
   elsif act = 'bkoff' then update ein_set set bk = '', bkat = null where one;
-  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx where id > 0; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}' where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx where id > 0; delete from ein_img where id <> ''; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}' where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
   elsif act <> 'list' then raise exception 'no'; end if;
-  return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
+  return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'acct',acct,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
-revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due() from public, anon, authenticated;
-grant execute on function ein_info(), ein_join(text,text,text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
+revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due(), ein_x_acct(text,text) from public, anon, authenticated;
+grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
 notify pgrst, 'reload schema';
