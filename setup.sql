@@ -68,7 +68,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',6,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',7,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -296,6 +296,7 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
     elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx','qo','qt') then ok := st;
+    elsif kd = 'bg' then ok := u.role = 'admin' and k0 = 'bg/0' and (v0 is null or jsonb_typeof(v0) = 'object' and length(v0::text) < 3000);
     elsif kd = 'ph' then ok := u.role = 'admin' and k0 = 'ph/0' and v0::text in ('0','1','2','3');
     elsif kd = 'ol' then a := array['ein']; ok := st and c.k is null and v0->>0 = me;
     elsif kd = 'sc' then a := array['ein'];
