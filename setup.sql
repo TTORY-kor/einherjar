@@ -112,10 +112,12 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'ask' then a := array[me,'ein']; ok := c.k is null and v0->>'who' = me;
     elsif kd = 'fv' then ok := q[3] = u.id;
     elsif kd = 'lk' then ok := q[2] = u.id;
+    elsif kd = 'qa' then ok := q[2] = u.id and (v0 is null or length(coalesce(v0->>'x','')) <= 400);
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
-    elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx') then ok := st;
+    elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx','qo','qt') then ok := st;
     elsif kd = 'ph' then ok := u.role = 'admin' and k0 = 'ph/0' and v0::text in ('0','1','2','3');
+    elsif kd = 'ol' then a := array['ein']; ok := st and c.k is null and v0->>0 = me;
     elsif kd = 'memo' then ok := st; a := array['ein'];
     elsif kd = 'an' then ok := st; select aud into a from ein_cell where k = 'ask/'||q[2]; a := coalesce(a,array['ein']);
     elsif kd = 'pay' then ok := st and c.k is null; a := array['u:'||q[2],'ein'];
