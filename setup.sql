@@ -86,7 +86,7 @@ create or replace function ein_logout(t text) returns void language sql security
 
 -- 예약 글. 운영진만 볼 수 있는 곳(sc/)에 두었다가, 시간이 되면 서버가 타임라인으로 옮깁니다
 create or replace function ein_x_nxt() returns void language sql security definer set search_path = public, extensions as $$
-  update ein_set set nxt = (select min((v->>'nx')::bigint) from ein_cell where k like 'sc/%' and v is not null and coalesce(v->>'off','0') <> '1' and (v->>'n')::int < jsonb_array_length(v->'L')) $$;
+  update ein_set set nxt = (select min((v->>'nx')::bigint) from ein_cell where k like 'sc/%' and v is not null and coalesce(v->>'off','0') <> '1' and (v->>'n')::int < jsonb_array_length(v->'L')) where one $$;
 
 create or replace function ein_x_due() returns void language plpgsql security definer set search_path = public, extensions as $$
 declare c record; v0 jsonb; w bigint := (extract(epoch from clock_timestamp())*1000)::bigint; nx bigint; n int; len int; step bigint; gap bigint; ph int; tid text; z int := 0; i text; begin
@@ -138,7 +138,7 @@ declare u ein_user := ein_x_who(t); begin
 create or replace function ein_backup(key text, a bigint default 0, o bigint default 0) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare s ein_set; begin
   select * into s from ein_set; if s.bk = '' or s.bk <> encode(digest(coalesce(key,''),'sha256'),'hex') then raise exception 'key'; end if;
-  delete from ein_tx where id <= a and at < now() - interval '30 days'; update ein_set set bkat = now();
+  delete from ein_tx where id <= a and at < now() - interval '30 days'; update ein_set set bkat = now() where one;
   return jsonb_build_object(
     'tx',(select coalesce(jsonb_agg(jsonb_build_array(x.id,round(extract(epoch from x.at)*1000),u.name,x.kind,x.txt,x.n,x.bal,x.item,x.q,x.oth) order by x.id),'[]') from (select * from ein_tx where id > a order by id limit 2000) x join ein_user u on u.id = x.uid),
     'ol',(select coalesce(jsonb_agg(jsonb_build_array(x.seq,x.v->3,coalesce(u.name,''),x.v->2,x.v->>1) order by x.seq),'[]') from (select * from ein_cell where k like 'ol/%' and v is not null and seq > o order by seq limit 2000) x left join ein_user u on 'u:'||u.id = x.v->>0),
@@ -225,11 +225,11 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
     elsif act = 'block' then update ein_user set blocked = (b = '1') where id = a; if b = '1' then delete from ein_here where uid = a; end if;
     else if char_length(b) not between 6 and 60 then raise exception 'pw'; end if; update ein_user set pw = crypt(b,gen_salt('bf',8)), fails = 0, wait = null where id = a; delete from ein_token where uid = a and a <> u.id; end if;
     perform pg_advisory_xact_lock(7702); perform ein_x_mem(a);
-  elsif act = 'open' then update ein_set set open = (b = '1');
-  elsif act = 'code' then update ein_set set code = left(trim(b),30);
-  elsif act = 'bk' then k0 := encode(gen_random_bytes(24),'hex'); update ein_set set bk = encode(digest(k0,'sha256'),'hex'), bkat = null;
-  elsif act = 'bkoff' then update ein_set set bk = '', bkat = null;
-  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here; update ein_user set me = '{}'; update ein_set set epoch = epoch + 1, nxt = null;
+  elsif act = 'open' then update ein_set set open = (b = '1') where one;
+  elsif act = 'code' then update ein_set set code = left(trim(b),30) where one;
+  elsif act = 'bk' then k0 := encode(gen_random_bytes(24),'hex'); update ein_set set bk = encode(digest(k0,'sha256'),'hex'), bkat = null where one;
+  elsif act = 'bkoff' then update ein_set set bk = '', bkat = null where one;
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx where id > 0; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}' where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
   elsif act <> 'list' then raise exception 'no'; end if;
   return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
