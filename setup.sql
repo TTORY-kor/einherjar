@@ -69,7 +69,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',10,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',11,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -302,6 +302,15 @@ declare s ein_set; begin
         select v->>'h' h, (v->>'at')::numeric w from ein_cell where k like 'toot/%' and v is not null union all select v->>0, (v->>3)::numeric from ein_cell where k like 're/%' and v is not null) z group by h) p on p.h = 'u:'||u.id),
     'sc',(select coalesce(jsonb_agg(jsonb_build_array(v->'nx',v->>'h',v->'n',jsonb_array_length(v->'L'),v->>'rp',coalesce(v->>'off','0'),(select string_agg(e,E'\n\n') from jsonb_array_elements_text(v->'L') e)) order by v->'nx'),'[]') from ein_cell where k like 'sc/%' and v is not null)); end $$;
 
+-- 신청 안내 페이지. 로그인하지 않은 사람도 읽습니다. 숨긴 글은 운영진에게만 내려갑니다
+create or replace function ein_guide(t text default '') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user; st boolean := false; r jsonb; begin
+  if coalesce(t,'') <> '' then u := ein_x_who(t); st := u.role <> 'runner'; end if;
+  select coalesce(jsonb_object_agg(substr(k,4), case when st then v when v->>'off' = '1' then '{"off":1}'::jsonb
+    when jsonb_typeof(v->'S') = 'array' then jsonb_set(v,'{S}',coalesce((select jsonb_agg(e order by i) from jsonb_array_elements(v->'S') with ordinality x(e,i) where coalesce(e->>'off','0') <> '1'),'[]'))
+    else v end),'{}') into r from ein_cell where k like 'gd/%' and v is not null;
+  return jsonb_build_object('st',st,'n',u.name,'c',r); end $$;
+
 -- 쓰기. ops = [{k:열쇠, v:값(없으면 지움), d:더할 수}]
 create or replace function ein_put(t text, ops jsonb) returns void language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text := 'u:'||u.id; o jsonb; k0 text; v0 jsonb; q text[]; kd text; c ein_cell; ok boolean; a text[]; h0 text; begin
@@ -354,6 +363,9 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
         if not exists(select 1 from ein_cell where k = 'mr/'||q[2] and v->>'st' = 'plan' and v->>'t' = v0->>'t' and v->'P' ? u.id) then continue; end if;
         perform ein_x_cell('mz/'||q[2]||'/'||u.id, v0->'t', u.id, null);
       end if;
+    -- 신청 안내 페이지의 글. 운영진만 고칩니다. 게임 사이트의 화면으로는 내려가지 않습니다
+    elsif kd = 'gd' then ok := st and array_length(q,1) = 2 and q[2] ~ '^[a-z0-9]{1,24}$' and (v0 is null or jsonb_typeof(v0) = 'object' and length(v0::text) < 150000)
+      and (c.k is not null or v0 is null or (select count(*) from ein_cell where k like 'gd/%' and v is not null) < 60); a := array['guide'];
     elsif kd = 'memo' then ok := st; a := array['ein'];
     elsif kd = 'an' then ok := st; select aud into a from ein_cell where k = 'ask/'||q[2]; a := coalesce(a,array['ein']);
     elsif kd = 'pay' then ok := st and c.k is null; a := array['u:'||q[2],'ein'];
@@ -404,7 +416,7 @@ declare u ein_user := ein_x_who(t); n int := 1 + (('x'||encode(gen_random_bytes(
 create or replace function ein_dorm(t text, rm text, b jsonb) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user := ein_x_who(t); begin
   if b is not null then
-    insert into ein_here(uid,room,x,y,em,say,sid,at) values (u.id,left(rm,20),(b->>'x')::int,(b->>'y')::int,left(coalesce(b->>'em',''),2),left(coalesce(b->>'say',''),60),(b->>'sid')::bigint,now())
+    insert into ein_here(uid,room,x,y,em,say,sid,at) values (u.id,left(rm,20),(b->>'x')::int,(b->>'y')::int,left(coalesce(b->>'em',''),2),left(coalesce(b->>'say',''),200),(b->>'sid')::bigint,now())
     on conflict (uid) do update set room=excluded.room,x=excluded.x,y=excluded.y,em=excluded.em,say=excluded.say,sid=excluded.sid,at=now();
   end if;
   return (select coalesce(jsonb_agg(jsonb_build_object('id',uid,'x',x,'y',y,'em',em,'say',say,'sid',sid)),'[]') from ein_here where room = rm and uid <> u.id and at > now() - interval '12 seconds'); end $$;
@@ -425,10 +437,10 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
   elsif act = 'code' then update ein_set set code = left(trim(b),30) where one;
   elsif act = 'bk' then k0 := encode(gen_random_bytes(24),'hex'); update ein_set set bk = encode(digest(k0,'sha256'),'hex'), bkat = null where one;
   elsif act = 'bkoff' then update ein_set set bk = '', bkat = null where one;
-  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx where id > 0; delete from ein_claim where uid <> ''; delete from ein_img where id <> ''; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}', mv = mv + 1 where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_tx where id > 0; delete from ein_claim where uid <> ''; delete from ein_img where id <> ''; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k not like 'gd/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}', mv = mv + 1 where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
   elsif act <> 'list' then raise exception 'no'; end if;
   return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'acct',acct,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
 revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due(), ein_x_acct(text,text), ein_x_rule() from public, anon, authenticated;
-grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean,bigint), ein_me(text,jsonb,jsonb), ein_gacha(text,text,int), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
+grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean,bigint), ein_me(text,jsonb,jsonb), ein_gacha(text,text,int), ein_save(text,jsonb), ein_put(text,jsonb), ein_guide(text), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
 notify pgrst, 'reload schema';
