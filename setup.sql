@@ -74,7 +74,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',16,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',17,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -499,11 +499,23 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
     elsif act = 'block' then update ein_user set blocked = (b = '1') where id = a; if b = '1' then delete from ein_here where uid = a; end if;
     else if char_length(b) not between 6 and 60 then raise exception 'pw'; end if; update ein_user set pw = crypt(b,gen_salt('bf',8)), fails = 0, wait = null where id = a; delete from ein_token where uid = a and a <> u.id; end if;
     perform pg_advisory_xact_lock(7702); perform ein_x_mem(a);
+  elsif act = 'del' then
+    -- 계정 지우기. b가 all이면 쓴 글까지, 아니면 글은 이름과 함께 남깁니다. 관리자는 권한을 먼저 내려야 지울 수 있습니다
+    perform pg_advisory_xact_lock(7701); select * into x from ein_user where id = a for update; if x.id is null or x.id = u.id or x.role = 'admin' then raise exception 'no'; end if;
+    perform pg_advisory_xact_lock(7702);
+    update ein_cell set v = null, seq = nextval('ein_seq') where v is not null and (
+      k in ('lk/'||a, 'pf/'||a) or k like 'rl/'||a||'/%' or k like 'dn/'||a||'/%' or k like 'dw/'||a||'/%' or (k like 'dw/%' and split_part(k,'/',4) = a) or k like 'fv/%/'||a or k like 'mc/%/'||a or k like 'mj/%/'||a
+      or (b = 'all' and (k like 'qa/'||a||'/%' or (k like 'toot/%' and v->>'h' = 'u:'||a) or (k like 're/%' and v->>0 = 'u:'||a) or (k like 'ask/%' and v->>'who' = 'u:'||a) or (k like 'dn/%' and v->>'h' = 'u:'||a)
+        or (k like 'dm/%' and 'u:'||a = any(string_to_array(regexp_replace(split_part(k,'/',2),'^o:',''),'|'))) or (k like 'say/%' and own = a and v->>0 in ('a','d') and v->>1 = x.name)
+        or (split_part(k,'/',1) in ('ac','jn') and split_part(k,'/',3) = x.name))));
+    if b = 'all' then perform ein_x_cell('mem/'||a, null, a, null);
+    else perform ein_x_cell('mem/'||a, jsonb_build_object('name',x.name,'role','runner','house',x.house,'blocked',true,'gone',1), a, null); update ein_cell set v = v - 'im', seq = nextval('ein_seq') where k like 'toot/%' and v->>'h' = 'u:'||a and v ? 'im'; update ein_cell set v = jsonb_set(v,'{9}','[]'), seq = nextval('ein_seq') where k like 're/%' and v->>0 = 'u:'||a and jsonb_typeof(v->9) = 'array' and jsonb_array_length(v->9) > 0; end if;
+    delete from ein_user where id = a;
   elsif act = 'open' then update ein_set set open = (b = '1') where one;
   elsif act = 'code' then update ein_set set code = left(trim(b),30) where one;
   elsif act = 'bk' then k0 := encode(gen_random_bytes(24),'hex'); update ein_set set bk = encode(digest(k0,'sha256'),'hex'), bkat = null where one;
   elsif act = 'bkoff' then update ein_set set bk = '', bkat = null where one;
-  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_say where id > 0; delete from ein_tx where id > 0; delete from ein_claim where uid <> ''; delete from ein_img where id <> ''; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k not like 'gd/%' and k <> 'ph/0'; delete from ein_here where uid <> ''; update ein_user set me = '{}', mv = mv + 1 where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
+  elsif act = 'wipe' then perform pg_advisory_xact_lock(7702); delete from ein_say where id > 0; delete from ein_tx where id > 0; delete from ein_claim where uid <> ''; delete from ein_img where id <> ''; delete from ein_cell where k not like 'mem/%' and k not like 'lk/%' and k not like 'gd/%' and k not in ('ph/0','qt/ex'); delete from ein_here where uid <> ''; update ein_user set me = '{}', mv = mv + 1 where id <> ''; update ein_set set epoch = epoch + 1, nxt = null where one;
   elsif act <> 'list' then raise exception 'no'; end if;
   return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'acct',acct,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
