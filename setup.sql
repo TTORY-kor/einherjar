@@ -74,7 +74,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',17,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',18,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -443,6 +443,11 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     end if;
     if v0 is null and kd in ('toot','re') then
       delete from ein_img where uid = c.own and id in (select jsonb_array_elements_text(z) from (select case when kd = 'toot' then c.v->'im' else c.v->9 end z) y where jsonb_typeof(z) = 'array');
+    end if;
+    -- 두상이나 전신 이미지를 바꾸거나 빼면 쓰지 않게 된 옛 이미지도 지웁니다
+    if kd = 'pf' and c.v is not null then
+      delete from ein_img where uid = u.id and id in (select x from jsonb_path_query(c.v,'$.**.pic') p, lateral (select p#>>'{}' x) q union select c.v->>'av')
+        and coalesce(v0::text,'') not like '%"'||id||'"%';
     end if;
     perform ein_x_cell(k0, v0, u.id, a);
     if kd = 'sc' then perform ein_x_nxt(); end if;
