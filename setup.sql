@@ -65,11 +65,11 @@ declare t text := encode(gen_random_bytes(32),'hex'); begin
 --   att 출석, att5 닷새째 출석, toot 글 하나, cap 하루에 글로 받는 한도(0이면 한도 없음), qna 오늘의 질문, rune 오늘의 룬, wish 소원,
 --   find 일상에서 한 번에 줍는 한도, turns 하루에 둘러보는 횟수, test 시험용 버튼(0이면 막음), goods 상품마다 [값, 파는 개수(0이면 끝없음)],
 --   gacha 뽑기의 처음 값(p 값, lim 하루 한도, R 등급마다 나올 확률, L [물건, 등급]). 운영진이 화면에서 저장하면 그 값을 씁니다
-create or replace function ein_x_rule() returns jsonb language sql immutable as $$ select '{"att": 10, "att5": 50, "toot": 1, "cap": 30, "qna": 10, "rune": 10, "wish": 10, "find": 30, "turns": 5, "test": 300, "goods": {"potion": [60, 0], "lamp": [90, 0], "map": [70, 0], "stone": [120, 8], "shield": [200, 4], "cloak": [240, 4], "crown": [120, 0], "bell2": [90, 0], "crow": [200, 6], "quill": [80, 0], "wreath": [150, 0], "bell": [300, 3], "mask": [260, 5], "letter": [180, 0]}, "gacha": {"on": 1, "n": "룬 상자", "d": "열어 보기 전에는 무엇이 들었는지 아무도 모릅니다.", "p": 50, "lim": 0, "R": [75, 21, 4], "L": [["mush",0],["apple",0],["honey",0],["fish",0],["herb",0],["berry",0],["flour",0],["potion",0],["map",0],["lamp",1],["stone",1],["bell2",1],["quill",1],["bun",1],["fly",1],["crow",2],["letter",2],["halo",2]]}}'::jsonb $$;
+create or replace function ein_x_rule() returns jsonb language sql immutable as $$ select '{"att": 10, "att5": 50, "toot": 1, "cap": 30, "qna": 10, "rune": 10, "wish": 10, "find": 30, "turns": 5, "wk": {"n": 20, "L": [["fish", 3], ["herb", 3], ["mush", 3], ["flour", 3], ["apple", 3], ["berry", 3], ["honey", 3], ["starf", 3]]}, "test": 300, "goods": {"potion": [60, 0], "lamp": [90, 0], "map": [70, 0], "stone": [120, 8], "shield": [200, 4], "cloak": [240, 4], "crown": [120, 0], "bell2": [90, 0], "crow": [200, 6], "quill": [80, 0], "wreath": [150, 0], "bell": [300, 3], "mask": [260, 5], "letter": [180, 0], "wp_star": [180, 0], "wp_vine": [180, 0], "wp_line": [120, 0], "wp_snow": [150, 0], "wp_rune": [260, 0], "tb_birch": [150, 0], "tb_dark": [200, 0], "tb_ice": [260, 0]}, "gacha": {"on": 1, "n": "룬 상자", "d": "열어 보기 전에는 무엇이 들었는지 아무도 모릅니다.", "p": 50, "lim": 0, "R": [75, 21, 4], "L": [["mush",0],["apple",0],["honey",0],["fish",0],["herb",0],["berry",0],["flour",0],["potion",0],["map",0],["lamp",1],["stone",1],["bell2",1],["quill",1],["bun",1],["fly",1],["crow",2],["letter",2],["halo",2]]}}'::jsonb $$;
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',11,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',13,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -162,8 +162,13 @@ declare u ein_user := ein_x_who(t); begin
   update ein_user set me = me || (b - 'coin' - 'bag'), mv = mv + 1 where id = u.id; end $$;
 
 -- 내 몫. p는 바뀐 칸, rows는 룬 조각과 물건의 드나듦입니다. 얼마를 받을 수 있는지는 근거를 보고 서버가 정합니다
+-- 이번 주 부탁. 월요일마다 바뀌고, 기숙사 러너 수에 한 사람 몫을 곱한 만큼 모이면 끝납니다
+create or replace function ein_x_wk(w int, h text) returns boolean language sql stable security definer set search_path = public, extensions as $$
+  select coalesce((select sum(c.v::text::int) from ein_cell c join ein_user x on c.k = 'wk/'||w||'/'||x.id where c.v is not null and x.house = h),0)
+    >= (ein_x_rule()->'wk'->'L'->(w % jsonb_array_length(ein_x_rule()->'wk'->'L'))->>1)::int * greatest(1,(select count(*) from ein_user where house = h and role = 'runner' and not blocked)) $$;
+
 create or replace function ein_me(t text, p jsonb default '[]', rows jsonb default '[]') returns jsonb language plpgsql security definer set search_path = public, extensions as $$
-declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb; coin int; r jsonb; bad jsonb := '[]'; cc text; q text[]; n0 int; q0 int; it text; why text; cl ein_claim; ce ein_cell; price int; stock int; sd int; today date := (now() at time zone 'Asia/Seoul')::date; kn text; ky text; dy date; dok boolean; a jsonb; begin
+declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb; coin int; r jsonb; bad jsonb := '[]'; cc text; q text[]; n0 int; q0 int; it text; why text; cl ein_claim; ce ein_cell; price int; stock int; sd int; today date := (now() at time zone 'Asia/Seoul')::date; kn text; ky text; dy date; dok boolean; a jsonb; wk int := ((((now() at time zone 'Asia/Seoul')::date - date '1970-01-01') + 3) / 7)::int; begin
   if jsonb_typeof(p) <> 'array' or jsonb_typeof(rows) <> 'array' or jsonb_array_length(p) > 250 or jsonb_array_length(rows) > 100 or length(p::text) > 200000 or length(rows::text) > 40000 then raise exception 'big'; end if;
   perform pg_advisory_xact_lock(7702);
   select * into u from ein_user where id = u.id for update;
@@ -188,6 +193,8 @@ declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb;
         else n0 := -price; perform ein_x_cell('sold/'||it, to_jsonb(sd+1), u.id, null); end if;
       elsif kn = 'att' then if dok and n0 in ((ru->>'att')::int,(ru->>'att5')::int) then null; else why := 'no'; end if;
       elsif kn in ('rune','qna') then if dok then n0 := (ru->>kn)::int; else why := 'no'; end if;
+      elsif kn = 'wk' then
+        if ky !~ '^\d{1,6}$' or ky::int not in (wk, wk-1) or not exists(select 1 from ein_cell where k = 'wk/'||ky||'/'||u.id and v is not null) or not ein_x_wk(ky::int, u.house) then why := 'no'; else n0 := (ru->'wk'->>'n')::int; end if;
       elsif cc = 'wish' then n0 := (ru->>'wish')::int;
       elsif kn = 'day' then if not dok or q[3] !~ '^\d{1,2}$' or q[3]::int not between 1 and (ru->>'turns')::int or n0 not between 1 and (ru->>'find')::int then why := 'no'; end if;
       elsif kn = 'toot' then
@@ -201,11 +208,18 @@ declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb;
     else
       n0 := 0;
       if it !~ '^\w{1,40}$' then why := 'no';
-      elsif q0 < 0 then if coalesce((bg->>it)::int,0) < -q0 then why := 'short'; end if;
+      elsif q0 < 0 then if coalesce((bg->>it)::int,0) < -q0 then why := 'short';
+        elsif kn = 'wkg' then
+          if q0 <> -1 or q[2] <> wk::text or it <> ru->'wk'->'L'->(wk % jsonb_array_length(ru->'wk'->'L'))->>0 then why := 'no';
+          else select coalesce(v::text::int,0) into sd from ein_cell where k = 'wk/'||wk||'/'||u.id; perform ein_x_cell('wk/'||wk||'/'||u.id, to_jsonb(coalesce(sd,0)+1), u.id, null); end if;
+        end if;
       elsif q0 <> 1 then why := 'no';
       elsif kn = 'got' then if not exists(select 1 from ein_claim where uid = u.id and c = 'buy:'||ky||':'||it) then why := 'no'; end if;
       elsif kn = 'day' then if not dok or q[3] !~ '^\d{1,2}$' or q[3]::int not between 1 and (ru->>'turns')::int then why := 'no'; end if;
+      elsif kn = 'fish' then if it <> 'fish' or not dok or q[3] !~ '^\d{1,2}$' or q[3]::int not between 1 and (ru->>'turns')::int then why := 'no'; end if;
       elsif kn = 'cook' then if (select count(*) from ein_claim where uid = u.id and c like 'mix:'||ky||':%') < 2 then why := 'no'; end if;
+      -- 화분에서 거둔 꽃. 다 자라려면 며칠이 걸리므로 이틀에 한 번만 받습니다
+      elsif kn = 'pot' then if it !~ '^fl_[a-z]{2,12}$' or exists(select 1 from ein_claim where uid = u.id and c like 'pot:%' and at > now() - interval '46 hours') then why := 'no'; end if;
       elsif kn = 'gift' then if ky !~ '^dm/' or not exists(select 1 from ein_cell where k = ky and v->>4 = it and v->>0 <> 'u:'||u.id and 'u:'||u.id = any(aud)) then why := 'no'; end if;
       else why := 'no'; end if;
     end if;
@@ -218,7 +232,7 @@ declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb;
   -- 바뀐 칸만 고칩니다. 룬 조각과 물건은 이 길로 바꿀 수 없습니다
   for r in select * from jsonb_array_elements(p) loop
     kn := r->>0;
-    if kn not in ('att','last','rune','wish','read','log','mark','led','ex','xl','rc','rd','dot','worn','rel','got','paid','set','light','vol','rm','aw','fav','qp','nr','bagt','dm') then continue; end if;
+    if kn not in ('att','last','rune','wish','read','log','mark','led','ex','xl','rc','rd','dot','worn','rel','got','paid','set','light','vol','rm','aw','fav','qp','nr','dk','bagt','dm') then continue; end if;
     if jsonb_array_length(r) = 2 then m := case when r->1 = 'null' then m - kn else jsonb_set(m,array[kn],r->1,true) end; continue; end if;
     if jsonb_typeof(m->kn) is distinct from 'object' and jsonb_typeof(m->kn) is distinct from 'array' then m := jsonb_set(m,array[kn],case kn when 'att' then '[0,0,0,0]' when 'last' then '["","","",""]' else '{}' end::jsonb,true); end if;
     ky := left(r->>1,200); a := r->2;
@@ -336,6 +350,12 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'qa' then ok := q[2] = u.id and (v0 is null or length(coalesce(v0->>'x','')) <= 400);
     elsif kd = 'pf' then ok := q[2] = u.id and array_length(q,1) = 2 and (v0 is null or length(v0::text) < 180000);
     elsif kd = 'rl' then ok := q[2] = u.id and (v0 is null or length(v0::text) < 600);
+    -- 내 책상. dn은 남이 두고 간 쪽지, dw는 남이 준 물
+    elsif kd = 'dn' then ok := array_length(q,1) = 3 and q[3] ~ '^[a-z0-9]{6,30}$' and case when c.k is null then v0 is not null and v0->>'h' = me and q[2] <> u.id and char_length(coalesce(v0->>'x','')) between 1 and 80 and length(v0::text) < 700
+        and exists(select 1 from ein_user where id = q[2]) and (select count(*) from ein_cell where k like 'dn/'||q[2]||'/%' and own = u.id and v is not null) < 10
+        else v0 is null and (c.v is null or c.v->>'h' = me or q[2] = u.id or st) end;
+    elsif kd = 'dw' then ok := array_length(q,1) = 4 and q[4] = u.id and q[2] <> u.id and q[3] ~ '^\d{4}-\d{1,2}-\d{1,2}$' and v0::text = '1' and exists(select 1 from ein_user where id = q[2]);
+      if ok then ok := abs(q[3]::date - (now() at time zone 'Asia/Seoul')::date) <= 1; end if;
     elsif kd = 'dc' then ok := st and q[2] in ('n','r','w','s') and array_length(q,1) = 2;
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
@@ -441,6 +461,6 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
   elsif act <> 'list' then raise exception 'no'; end if;
   return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'acct',acct,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
-revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due(), ein_x_acct(text,text), ein_x_rule() from public, anon, authenticated;
+revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due(), ein_x_acct(text,text), ein_x_rule(), ein_x_wk(int,text) from public, anon, authenticated;
 grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean,bigint), ein_me(text,jsonb,jsonb), ein_gacha(text,text,int), ein_save(text,jsonb), ein_put(text,jsonb), ein_guide(text), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
 notify pgrst, 'reload schema';
