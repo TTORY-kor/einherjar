@@ -69,7 +69,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',8,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',10,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -305,7 +305,7 @@ declare s ein_set; begin
 -- 쓰기. ops = [{k:열쇠, v:값(없으면 지움), d:더할 수}]
 create or replace function ein_put(t text, ops jsonb) returns void language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text := 'u:'||u.id; o jsonb; k0 text; v0 jsonb; q text[]; kd text; c ein_cell; ok boolean; a text[]; h0 text; begin
-  if jsonb_typeof(ops) <> 'array' or jsonb_array_length(ops) > 60 or length(ops::text) > 60000 then raise exception 'big'; end if;
+  if jsonb_typeof(ops) <> 'array' or jsonb_array_length(ops) > 60 or length(ops::text) > 260000 then raise exception 'big'; end if;
   perform pg_advisory_xact_lock(7702);
   for o in select * from jsonb_array_elements(ops) loop
     k0 := o->>'k'; v0 := nullif(o->'v','null'::jsonb); q := string_to_array(k0,'/'); kd := q[1]; a := null; ok := false; c := null;
@@ -325,7 +325,7 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'fv' then ok := q[3] = u.id;
     elsif kd = 'lk' then ok := q[2] = u.id;
     elsif kd = 'qa' then ok := q[2] = u.id and (v0 is null or length(coalesce(v0->>'x','')) <= 400);
-    elsif kd = 'pf' then ok := q[2] = u.id and array_length(q,1) = 2 and (v0 is null or length(v0::text) < 20000);
+    elsif kd = 'pf' then ok := q[2] = u.id and array_length(q,1) = 2 and (v0 is null or length(v0::text) < 180000);
     elsif kd = 'rl' then ok := q[2] = u.id and (v0 is null or length(v0::text) < 600);
     elsif kd = 'dc' then ok := st and q[2] in ('n','r','w','s') and array_length(q,1) = 2;
     elsif kd = 'jn' then ok := q[3] = u.name;
