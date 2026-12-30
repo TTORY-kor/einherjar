@@ -69,7 +69,7 @@ create or replace function ein_x_rule() returns jsonb language sql immutable as 
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',13,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',14,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -354,7 +354,8 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'dn' then ok := array_length(q,1) = 3 and q[3] ~ '^[a-z0-9]{6,30}$' and case when c.k is null then v0 is not null and v0->>'h' = me and q[2] <> u.id and char_length(coalesce(v0->>'x','')) between 1 and 80 and length(v0::text) < 700
         and exists(select 1 from ein_user where id = q[2]) and (select count(*) from ein_cell where k like 'dn/'||q[2]||'/%' and own = u.id and v is not null) < 10
         else v0 is null and (c.v is null or c.v->>'h' = me or q[2] = u.id or st) end;
-    elsif kd = 'dw' then ok := array_length(q,1) = 4 and q[4] = u.id and q[2] <> u.id and q[3] ~ '^\d{4}-\d{1,2}-\d{1,2}$' and v0::text = '1' and exists(select 1 from ein_user where id = q[2]);
+    elsif kd = 'dw' then ok := array_length(q,1) = 4 and q[4] = u.id and q[2] <> u.id and q[3] ~ '^\d{4}-\d{1,2}-\d{1,2}$' and v0::text = '1' and exists(select 1 from ein_user where id = q[2])
+        and not exists(select 1 from ein_cell where k like 'dw/%/'||q[3]||'/'||u.id and k <> k0 and v is not null); -- 남의 화분에는 하루에 한 번만
       if ok then ok := abs(q[3]::date - (now() at time zone 'Asia/Seoul')::date) <= 1; end if;
     elsif kd = 'dc' then ok := st and q[2] in ('n','r','w','s') and array_length(q,1) = 2;
     elsif kd = 'jn' then ok := q[3] = u.name;
