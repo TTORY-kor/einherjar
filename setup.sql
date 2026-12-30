@@ -63,12 +63,13 @@ declare t text := encode(gen_random_bytes(32),'hex'); begin
 
 -- 룬 조각을 얼마나 줄지. 숫자만 바꿔 다시 실행하면 됩니다. 확정된 값이 아니라 시험용입니다
 --   att 출석, att5 닷새째 출석, toot 글 하나, cap 하루에 글로 받는 한도(0이면 한도 없음), qna 오늘의 질문, rune 오늘의 룬, wish 소원,
---   find 일상에서 한 번에 줍는 한도, turns 하루에 둘러보는 횟수, test 시험용 버튼(0이면 막음), goods 상품마다 [값, 파는 개수(0이면 끝없음)]
-create or replace function ein_x_rule() returns jsonb language sql immutable as $$ select '{"att": 10, "att5": 50, "toot": 1, "cap": 30, "qna": 10, "rune": 10, "wish": 10, "find": 30, "turns": 5, "test": 300, "goods": {"potion": [60, 0], "lamp": [90, 0], "map": [70, 0], "stone": [120, 8], "shield": [200, 4], "cloak": [240, 4], "crown": [120, 0], "bell2": [90, 0], "crow": [200, 6], "quill": [80, 0], "wreath": [150, 0], "bell": [300, 3], "mask": [260, 5], "letter": [180, 0]}}'::jsonb $$;
+--   find 일상에서 한 번에 줍는 한도, turns 하루에 둘러보는 횟수, test 시험용 버튼(0이면 막음), goods 상품마다 [값, 파는 개수(0이면 끝없음)],
+--   gacha 뽑기의 처음 값(p 값, lim 하루 한도, R 등급마다 나올 확률, L [물건, 등급]). 운영진이 화면에서 저장하면 그 값을 씁니다
+create or replace function ein_x_rule() returns jsonb language sql immutable as $$ select '{"att": 10, "att5": 50, "toot": 1, "cap": 30, "qna": 10, "rune": 10, "wish": 10, "find": 30, "turns": 5, "test": 300, "goods": {"potion": [60, 0], "lamp": [90, 0], "map": [70, 0], "stone": [120, 8], "shield": [200, 4], "cloak": [240, 4], "crown": [120, 0], "bell2": [90, 0], "crow": [200, 6], "quill": [80, 0], "wreath": [150, 0], "bell": [300, 3], "mask": [260, 5], "letter": [180, 0]}, "gacha": {"on": 1, "n": "룬 상자", "d": "열어 보기 전에는 무엇이 들었는지 아무도 모릅니다.", "p": 50, "lim": 0, "R": [75, 21, 4], "L": [["mush",0],["apple",0],["honey",0],["fish",0],["herb",0],["berry",0],["flour",0],["potion",0],["map",0],["lamp",1],["stone",1],["bell2",1],["quill",1],["bun",1],["fly",1],["crow",2],["letter",2],["halo",2]]}}'::jsonb $$;
 
 -- 가입할 수 있는지, 첫 계정인지 알려 줍니다
 create or replace function ein_info() returns jsonb language sql security definer set search_path = public, extensions as $$
-  select jsonb_build_object('v',7,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
+  select jsonb_build_object('v',8,'r',ein_x_rule(),'now',(extract(epoch from clock_timestamp())*1000)::bigint,'open',open,'code',code<>'','first',not exists(select 1 from ein_user),'phase',(select v from ein_cell where k = 'ph/0')) from ein_set $$;
 
 -- 아이디를 쓸 수 있는지 봅니다. 남의 캐릭터 이름과도 겹치지 않아야 합니다
 create or replace function ein_x_acct(ac text, i text) returns text language plpgsql security definer set search_path = public, extensions as $$
@@ -232,6 +233,40 @@ declare u ein_user := ein_x_who(t); ru jsonb := ein_x_rule(); m jsonb; bg jsonb;
   return jsonb_build_object('mv',u.mv,'me',m,'no',bad); end $$;
 
 
+-- 뽑기. 무엇이 나올지는 서버가 고르고, 값을 빼고 물건을 넣는 일까지 한 번에 합니다. cid가 같으면 다시 뽑지 않고 지난 결과를 돌려줍니다
+create or replace function ein_gacha(t text, cid text, n int) returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare u ein_user := ein_x_who(t); g jsonb; m jsonb; bg jsonb; coin int; cost int; had text; cnt int; res text[] := '{}'; w int[]; tot int; x int; gr int; it text; L jsonb; i int; today date := (now() at time zone 'Asia/Seoul')::date; begin
+  if cid !~ '^[a-z0-9]{6,30}$' or n not in (1,10) then raise exception 'no'; end if;
+  perform pg_advisory_xact_lock(7702);
+  select * into u from ein_user where id = u.id for update; m := u.me;
+  select c.iid into had from ein_claim c where c.uid = u.id and c.c = 'gc:'||cid;
+  if had is not null then return jsonb_build_object('r',to_jsonb(string_to_array(had,',')),'mv',u.mv,'me',m); end if;
+  g := coalesce((select v from ein_cell where k = 'gc/0' and v is not null), ein_x_rule()->'gacha');
+  if coalesce(g->>'on','0') <> '1' then raise exception 'gshut'; end if;
+  coin := coalesce((m->>'coin')::int,0); bg := coalesce(m->'bag','{}'); cost := (g->>'p')::int * n;
+  if coin < cost then raise exception 'short'; end if;
+  if (g->>'lim')::int > 0 then
+    select coalesce(sum(array_length(string_to_array(c.iid,','),1)),0) into cnt from ein_claim c where c.uid = u.id and c.c like 'gc:%' and (c.at at time zone 'Asia/Seoul')::date = today;
+    if cnt + n > (g->>'lim')::int then raise exception 'glim'; end if; end if;
+  -- 물건이 하나도 없는 등급은 확률에서 뺍니다
+  select array_agg(case when exists(select 1 from jsonb_array_elements(g->'L') e where (e->>1)::int = q.o-1) then q.y::int else 0 end order by q.o) into w from jsonb_array_elements_text(g->'R') with ordinality q(y,o);
+  tot := w[1]+w[2]+w[3]; if tot < 1 then raise exception 'gshut'; end if;
+  for i in 1..n loop
+    x := (('x'||encode(gen_random_bytes(4),'hex'))::bit(32)::bigint % tot)::int;
+    gr := case when x < w[1] then 0 when x < w[1]+w[2] then 1 else 2 end;
+    select jsonb_agg(e->>0) into L from jsonb_array_elements(g->'L') e where (e->>1)::int = gr;
+    it := L->>((('x'||encode(gen_random_bytes(4),'hex'))::bit(32)::bigint % jsonb_array_length(L))::int);
+    res := res || (it||':'||gr); bg := jsonb_set(bg,array[it],to_jsonb(coalesce((bg->>it)::int,0)+1),true);
+    insert into ein_tx(uid,cid,at,kind,txt,n,bal,item,q,oth) values (u.id,'g'||cid||'x'||i,now(),'물건','뽑기에서 나왔습니다',0,coin-cost,it,1,'');
+    if gr = 2 then perform ein_x_cell('gl/'||to_char(clock_timestamp(),'YYYYMMDDHH24MISSUS')||u.id, jsonb_build_array(u.id,it,(extract(epoch from clock_timestamp())*1000)::bigint), u.id, null); end if;
+  end loop;
+  coin := coin - cost;
+  insert into ein_tx(uid,cid,at,kind,txt,n,bal) values (u.id,'g'||cid,now(),'구매','뽑기 '||n||'번',-cost,coin);
+  insert into ein_claim(uid,c,n,iid) values (u.id,'gc:'||cid,-cost,array_to_string(res,','));
+  m := m || jsonb_build_object('coin',coin,'bag',bg);
+  update ein_user set me = m, mv = mv + 1 where id = u.id returning mv into u.mv;
+  return jsonb_build_object('r',to_jsonb(res),'mv',u.mv,'me',m); end $$;
+
 -- 거래 내역. 룬 조각과 물건이 오갈 때마다 한 줄씩 남깁니다. 고치거나 지우는 길은 없습니다
 create or replace function ein_tx(t text, rows jsonb) returns void language plpgsql security definer set search_path = public, extensions as $$
 declare u ein_user := ein_x_who(t); begin
@@ -296,6 +331,9 @@ declare u ein_user := ein_x_who(t); st boolean := u.role <> 'runner'; me text :=
     elsif kd = 'jn' then ok := q[3] = u.name;
     elsif kd = 'sold' then ok := o ? 'd' and (o->>'d')::int = 1;
     elsif kd in ('hp','bs','st','room','gone','pd','fq','sp','goods','wx','qo','qt') then ok := st;
+    elsif kd = 'gc' then ok := st and k0 = 'gc/0' and jsonb_typeof(v0) = 'object' and length(v0::text) < 6000 and v0->>'on' in ('0','1') and v0->>'p' ~ '^[1-9][0-9]{0,4}$' and v0->>'lim' ~ '^[0-9]{1,3}$'
+        and jsonb_typeof(v0->'R') = 'array' and jsonb_array_length(v0->'R') = 3 and not exists(select 1 from jsonb_array_elements_text(v0->'R') e where e !~ '^[0-9]{1,3}$') and (select sum(e::int) from jsonb_array_elements_text(v0->'R') e) = 100
+        and jsonb_typeof(v0->'L') = 'array' and jsonb_array_length(v0->'L') between 1 and 80 and not exists(select 1 from jsonb_array_elements(v0->'L') e where coalesce(e->>0,'') !~ '^\w{1,40}$' or coalesce(e->>1,'') !~ '^[012]$');
     elsif kd = 'bg' then ok := u.role = 'admin' and k0 = 'bg/0' and (v0 is null or jsonb_typeof(v0) = 'object' and length(v0::text) < 3000);
     elsif kd = 'ph' then ok := u.role = 'admin' and k0 = 'ph/0' and v0::text in ('0','1','2','3');
     elsif kd = 'ol' then a := array['ein']; ok := st and c.k is null and v0->>0 = me;
@@ -392,5 +430,5 @@ declare u ein_user := ein_x_who(t); x ein_user; k0 text; begin
   return (select jsonb_build_object('open',open,'code',code,'bk',bk<>'','bkat',bkat,'key',k0,'users',(select jsonb_agg(jsonb_build_object('id',id,'name',name,'acct',acct,'role',role,'house',house,'blocked',blocked,'made',made,'seen',seen) order by case role when 'admin' then 0 when 'master' then 1 else 2 end, made) from ein_user)) from ein_set); end $$;
 
 revoke all on function ein_x_who(text), ein_x_cell(text,jsonb,text,text[]), ein_x_mem(text), ein_x_token(text), ein_x_nxt(), ein_x_due(), ein_x_acct(text,text), ein_x_rule() from public, anon, authenticated;
-grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean,bigint), ein_me(text,jsonb,jsonb), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
+grant execute on function ein_info(), ein_join(text,text,text,text,text), ein_acct(text,text), ein_img_put(text,text), ein_img(text,text), ein_login(text,text), ein_logout(text), ein_pull(text,bigint,boolean,bigint), ein_me(text,jsonb,jsonb), ein_gacha(text,text,int), ein_save(text,jsonb), ein_put(text,jsonb), ein_roll(text,text,text,int,boolean), ein_dorm(text,text,jsonb), ein_admin(text,text,text,text), ein_tx(text,jsonb), ein_backup(text,bigint,bigint) to anon;
 notify pgrst, 'reload schema';
